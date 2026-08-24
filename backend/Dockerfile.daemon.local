@@ -1,0 +1,39 @@
+# Local production build of scanopy-daemon with the SNMPv3 context_name fix
+# (vendor/snmp2 build() — see vendor/snmp2/README.md). Upstream's Dockerfile.daemon
+# expects a pre-built binary from their own CI; this builds from source instead,
+# same package list as Dockerfile.daemon's runtime stage.
+FROM lukemathwalker/cargo-chef:latest-rust-1.90 AS chef
+WORKDIR /app
+
+FROM chef AS planner
+COPY backend/ .
+RUN cargo chef prepare --recipe-path recipe.json
+
+FROM chef AS rust-builder
+COPY --from=planner /app/recipe.json recipe.json
+COPY backend/vendor/ ./vendor/
+RUN cargo chef cook --release --recipe-path recipe.json --bin daemon
+
+COPY backend/ .
+RUN cargo build --release --bin daemon
+RUN test -f /app/target/release/daemon || (echo "daemon binary not found" && exit 1)
+
+FROM debian:trixie-slim AS runtime
+RUN apt-get update && apt-get install -y \
+    ca-certificates \
+    curl \
+    iproute2 \
+    iputils-ping \
+    net-tools \
+    procps \
+    tcpdump \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=rust-builder /app/target/release/daemon /usr/local/bin/scanopy-daemon
+RUN chmod +x /usr/local/bin/scanopy-daemon
+
+EXPOSE 60073
+HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
+    CMD curl -f http://localhost:60073/api/health || exit 1
+
+CMD ["scanopy-daemon"]

@@ -24,6 +24,10 @@ path = "src/bin/generate-fixtures.rs"
 name = "license"
 path = "src/bin/license.rs"
 
+[[bin]]
+name = "fdb-test"
+path = "src/bin/fdb-test.rs"
+
 [lib]
 name = "scanopy"
 path = "src/lib.rs"

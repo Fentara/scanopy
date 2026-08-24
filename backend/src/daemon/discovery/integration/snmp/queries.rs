@@ -337,6 +337,26 @@ where
             stop_detail = None;
             continue 'walk;
         }
+        // Retries under GETBULK are exhausted and the agent is still answering with an OID
+        // that doesn't advance past what we asked from. Some devices (observed: Cisco IOS-XE,
+        // SNMPv3 request scoped to a named VLAN context) accept a GETBULK request without
+        // rejecting it at the protocol level, but answer every repetition with the base OID
+        // itself instead of advancing — indistinguishable from BulkUnsupported by response
+        // shape alone, only by this exhausted-retry pattern. Falling back to GETNEXT, the same
+        // escape hatch used when an agent rejects GETBULK outright, recovers the walk instead
+        // of abandoning it with zero rows.
+        if retry_page && use_bulk {
+            debug!(
+                ip = %ip,
+                base = base_oid_str,
+                "GETBULK retries exhausted with a non-advancing response; falling back to GETNEXT"
+            );
+            use_bulk = false;
+            desync_retries = 0;
+            stop = WalkStop::EndOfSubtree;
+            stop_detail = None;
+            continue 'walk;
+        }
         if done {
             break;
         }

@@ -132,9 +132,9 @@ pub async fn create_session(
             let auth_pw = v3.auth_password.resolve("auth_password", "SNMPv3")?;
             let priv_pw = v3.priv_password.resolve("priv_password", "SNMPv3")?;
 
-            // AuthPriv: both authentication and encryption. snmp2 0.5.0 only
-            // transmits the default (empty) context, so context_name is ignored
-            // on the wire here.
+            // AuthPriv: both authentication and encryption. context_name is
+            // transmitted as the ScopedPDU contextName (empty/default context
+            // if unset) — see vendor/snmp2/README.md's local-patch log.
             let security = snmp2::v3::Security::new(
                 v3.security_name.as_bytes(),
                 auth_pw.expose_secret().as_bytes(),
@@ -143,7 +143,8 @@ pub async fn create_session(
             .with_auth(snmp2::v3::Auth::AuthPriv {
                 cipher: v3.priv_protocol.into(),
                 privacy_password: priv_pw.expose_secret().as_bytes().to_vec(),
-            });
+            })
+            .with_context_name(v3.context_name.as_deref().unwrap_or("").as_bytes());
 
             tracing::debug!(
                 ip = %ip,

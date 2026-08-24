@@ -14,6 +14,15 @@ Why vendored:
 Local patch:
   * src/v3.rs `calculate_hmac` — `mac.update(data)` → `Mac::update(&mut mac, data)`
     (6 call sites, one per auth protocol). No other changes.
+  * src/v3.rs `Security`/`build()` — upstream hardcoded an empty ScopedPDU
+    contextName on every outgoing request, so a context_name configured on a
+    credential was silently dropped on the wire. Added `context_name: Vec<u8>`
+    field + `with_context_name()`/`context_name()` to `Security`, and `build()`
+    now writes `security.context_name()` instead of `&[]` in both the
+    encrypted and plaintext branches. Fixes SNMPv3 access scoped to a named
+    context (e.g. Cisco IOS-XE per-VLAN contexts), which previously received
+    well-formed-but-out-of-context requests the device's USM group couldn't
+    authorize. Reported/upstreamed separately.
 
 Remove this vendored copy and return to a crates.io dependency once upstream
 publishes a release that compiles with `crypto-rust`.

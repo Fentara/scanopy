@@ -1,0 +1,37 @@
+FROM lukemathwalker/cargo-chef:latest-rust-1.90 AS chef
+WORKDIR /app
+
+FROM chef AS planner
+COPY backend/ .
+RUN cargo chef prepare --recipe-path recipe.json
+
+FROM chef AS rust-builder
+COPY --from=planner /app/recipe.json recipe.json
+COPY backend/vendor/ ./vendor/
+RUN cargo chef cook --release --recipe-path recipe.json --bin daemon --bin fdb-test
+
+COPY backend/ .
+RUN cargo build --release --bin daemon --bin fdb-test
+RUN test -f /app/target/release/daemon || (echo "daemon binary not found" && exit 1)
+RUN test -f /app/target/release/fdb-test || (echo "fdb-test binary not found" && exit 1)
+
+FROM debian:trixie-slim AS runtime
+RUN apt-get update && apt-get install -y \
+    ca-certificates \
+    curl \
+    iproute2 \
+    iputils-ping \
+    net-tools \
+    procps \
+    tcpdump \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=rust-builder /app/target/release/daemon /usr/local/bin/scanopy-daemon
+COPY --from=rust-builder /app/target/release/fdb-test /usr/local/bin/fdb-test
+RUN chmod +x /usr/local/bin/scanopy-daemon /usr/local/bin/fdb-test
+
+EXPOSE 60073
+HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
+    CMD curl -f http://localhost:60073/api/health || exit 1
+
+CMD ["scanopy-daemon"]

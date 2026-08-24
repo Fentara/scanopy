@@ -263,6 +263,15 @@ pub struct Security {
     pub(crate) key_extension_method: Option<KeyExtension>,
     pub(crate) authoritative_state: AuthoritativeState,
     pub(crate) plain_buf: Vec<u8>,
+    // SCANOPY LOCAL PATCH: upstream snmp2 0.5.0 never transmits a ScopedPDU
+    // contextName — `build()` hardcoded an empty octet string regardless of
+    // what the caller wanted. That silently breaks every device that scopes
+    // SNMPv3 access to a named context (e.g. Cisco IOS-XE per-VLAN contexts),
+    // since requests arrive well-formed but outside any context the device's
+    // USM group is authorized for. Added a real field + builder so callers
+    // can set it. Remove this vendored crate once a fixed upstream release
+    // is published. See vendor/snmp2/README.md.
+    pub(crate) context_name: Vec<u8>,
 }
 
 impl Security {
@@ -275,7 +284,19 @@ impl Security {
             key_extension_method: None,
             authoritative_state: AuthoritativeState::default(),
             plain_buf: Vec::new(),
+            context_name: Vec::new(),
         }
+    }
+
+    /// Set the SNMPv3 ScopedPDU contextName to transmit with every request on
+    /// this session. Leave unset (default: empty) for the default context.
+    pub fn with_context_name(mut self, context_name: &[u8]) -> Self {
+        self.context_name = context_name.to_vec();
+        self
+    }
+
+    pub fn context_name(&self) -> &[u8] {
+        &self.context_name
     }
 
     pub fn with_auth(mut self, auth: Auth) -> Self {
@@ -1168,7 +1189,7 @@ pub(crate) fn build(
         let mut pdu_buf = Buf::default();
         pdu_buf.push_sequence(|buf| {
             pdu::build_inner(req_id, ident, values, max_repetitions, non_repeaters, buf);
-            buf.push_octet_string(&[]);
+            buf.push_octet_string(security.context_name());
             buf.push_octet_string(security.engine_id());
         });
         let (encrypted, salt) = security.encrypt(&pdu_buf)?;
@@ -1184,7 +1205,7 @@ pub(crate) fn build(
         } else {
             buf.push_sequence(|buf| {
                 pdu::build_inner(req_id, ident, values, max_repetitions, non_repeaters, buf);
-                buf.push_octet_string(&[]);
+                buf.push_octet_string(security.context_name());
                 buf.push_octet_string(security.engine_id());
             });
         }
