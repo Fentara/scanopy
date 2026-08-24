@@ -295,6 +295,14 @@ impl Security {
         self
     }
 
+    /// Change the ScopedPDU contextName for subsequent requests on an already-built
+    /// session. Context is a per-PDU field, not part of the authenticated engine state
+    /// (engine ID/boots/time, keys), so this does not require re-running discovery —
+    /// see [`AsyncSession::set_context_name`].
+    pub fn set_context_name(&mut self, context_name: &[u8]) {
+        self.context_name = context_name.to_vec();
+    }
+
     pub fn context_name(&self) -> &[u8] {
         &self.context_name
     }

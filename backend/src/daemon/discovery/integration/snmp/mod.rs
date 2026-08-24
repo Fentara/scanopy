@@ -478,43 +478,8 @@ impl DiscoveryIntegration for SnmpIntegration {
             "ENTITY-MIB inventory queried"
         );
 
-        // Walk dot1dBasePortIfIndex once and share it. Both the bridge FDB and per-port VLAN
-        // membership are keyed by bridge port, and each used to walk this table for itself —
-        // so a switch that answers the OID with silence rather than `noSuchObject` (the
-        // Ubiquiti USW-Pro-Max does) paid the walk timeout twice per scan for a table that
-        // was never going to arrive.
-        let bridge_ports = query_or_default(
-            ip,
-            "bridge_port_mapping",
-            query_bridge_port_mapping(&mut session, ip),
-        )
-        .await;
-        tracing::debug!(
-            ip = %ip,
-            count = bridge_ports.records.len(),
-            complete = bridge_ports.complete,
-            "Bridge port mappings collected"
-        );
-
-        // Query bridge FDB for MAC-to-port mappings
-        let fdb = query_or_default(
-            ip,
-            "bridge_fdb",
-            query_bridge_fdb(&mut session, ip, &bridge_ports),
-        )
-        .await;
-        let fdb_complete = fdb.complete;
-        let fdb_reason = fdb.reason;
-        let bridge_fdb = fdb.records;
-        let fdb_count = bridge_fdb.len();
-        tracing::info!(
-            ip = %ip,
-            count = fdb_count,
-            complete = fdb_complete,
-            "Bridge FDB entries collected"
-        );
-
-        // Query VLAN table for VLAN names and persist as VLAN entities
+        // Query VLAN table for VLAN names and persist as VLAN entities. Moved ahead of the
+        // Bridge-MIB block below so its VLAN list can drive that block's per-VLAN context loop.
         let vlan_table =
             query_or_default(ip, "vlan_table", query_vlan_table(&mut session, ip)).await;
         let vlan_names_outcome = SnmpGroupOutcome {
@@ -544,6 +509,84 @@ impl DiscoveryIntegration for SnmpIntegration {
         } else {
             std::collections::HashMap::new()
         };
+
+        // Bridge-MIB (dot1dBasePortIfIndex, bridge FDB) is instantiated per-VLAN on Cisco
+        // IOS-XE and selected by SNMPv3 context — the opposite of every other query in this
+        // function, which only gets real data under the *default* context the session
+        // opened with (see create_session's doc comment). Context is a per-PDU protocol
+        // field, not part of the authenticated engine state, so switching it — once per VLAN
+        // below, then back to default when done — needs no new handshake per switch and is
+        // cheaper than a session per VLAN.
+        //
+        // Walked once per VLAN the device reports (from the table above) rather than once
+        // under a single fixed context, so hosts on every VLAN show up in Bridge FDB, not
+        // just whichever VLAN a credential happens to be configured with. Falls back to the
+        // credential's configured context_name if VLAN discovery returned nothing (no
+        // Q-BRIDGE/VTP support), preserving single-context behavior on such devices.
+        let vlan_contexts: Vec<String> = if vlan_table.is_empty() {
+            vec![
+                credential
+                    .v3
+                    .as_ref()
+                    .and_then(|v3| v3.context_name.clone())
+                    .unwrap_or_default(),
+            ]
+        } else {
+            vlan_table
+                .iter()
+                .map(|v| format!("vlan-{}", v.vlan_id))
+                .collect()
+        };
+
+        // dot1dBasePortIfIndex is walked once per VLAN alongside FDB, since Cisco's per-VLAN
+        // BRIDGE-MIB instance can list a different set of participating ports per VLAN — the
+        // same reason the two used to be walked together under one context. Kept for
+        // query_port_vlan_membership below, which needs *a* bridge-port map, not a merged
+        // one; last VLAN's mapping wins, matching this loop's single-context predecessor.
+        let mut bridge_ports = SnmpCollection::default();
+        let mut bridge_fdb: Vec<BridgeFdbEntry> = Vec::new();
+        let mut fdb_complete = true;
+        let mut fdb_reason = None;
+        for vlan_context in &vlan_contexts {
+            session.set_context_name(vlan_context.as_bytes());
+            let this_bridge_ports = query_or_default(
+                ip,
+                "bridge_port_mapping",
+                query_bridge_port_mapping(&mut session, ip),
+            )
+            .await;
+            let this_fdb = query_or_default(
+                ip,
+                "bridge_fdb",
+                query_bridge_fdb(&mut session, ip, &this_bridge_ports),
+            )
+            .await;
+            tracing::debug!(
+                ip = %ip,
+                context = %vlan_context,
+                bridge_port_count = this_bridge_ports.records.len(),
+                fdb_count = this_fdb.records.len(),
+                "Bridge-MIB walked for one VLAN context"
+            );
+            fdb_complete &= this_fdb.complete;
+            if this_fdb.reason.is_some() {
+                fdb_reason = this_fdb.reason;
+            }
+            bridge_fdb.extend(this_fdb.records);
+            bridge_ports = this_bridge_ports;
+        }
+        // Back to the default context — every query below needs it (see create_session's
+        // doc comment), and leaving the session on a VLAN context would silently empty them
+        // exactly like the regression this fixes.
+        session.set_context_name(b"");
+        let fdb_count = bridge_fdb.len();
+        tracing::info!(
+            ip = %ip,
+            count = fdb_count,
+            complete = fdb_complete,
+            vlans_walked = vlan_contexts.len(),
+            "Bridge FDB entries collected"
+        );
 
         // Query per-port VLAN membership
         let port_vlan_membership = query_or_default(

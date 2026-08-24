@@ -76,6 +76,19 @@ fn starting_request_id() -> i32 {
 /// a session overflow the tokio worker thread stacks in debug builds — the daemon
 /// uses 4MB stacks, but `deep_scan_host`'s state machine (which includes SNMP query
 /// sub-futures) is large enough in debug mode to overflow.
+///
+/// SNMPv3 sessions always start on the *default* context, regardless of what the
+/// credential's `context_name` is configured to — most MIBs on a device using named
+/// contexts (LLDP-MIB, CDP-MIB, ENTITY-MIB, Q-BRIDGE VLAN table/port-membership, ...)
+/// only respond under the default context, even when the SNMP group's read-view is
+/// unrestricted (confirmed empirically 2026-08-23 against a Cisco 3850 running
+/// per-VLAN SNMPv3 contexts — see project-roadmap.md's entry for that date). Callers
+/// that need the configured context for a specific VLAN-scoped table (Bridge-MIB's
+/// `dot1dBasePortIfIndex`/FDB) should switch to it immediately before that call via
+/// [`snmp2::AsyncSession::set_context_name`] and switch back to `b""` immediately
+/// after — context is a per-PDU protocol field (RFC 3412), not part of the
+/// authenticated engine state, so this needs no new handshake and is safe to do
+/// mid-session.
 pub async fn create_session(
     ip: IpAddr,
     credential: &SnmpQueryCredential,
@@ -132,9 +145,9 @@ pub async fn create_session(
             let auth_pw = v3.auth_password.resolve("auth_password", "SNMPv3")?;
             let priv_pw = v3.priv_password.resolve("priv_password", "SNMPv3")?;
 
-            // AuthPriv: both authentication and encryption. context_name is
-            // transmitted as the ScopedPDU contextName (empty/default context
-            // if unset) — see vendor/snmp2/README.md's local-patch log.
+            // AuthPriv: both authentication and encryption. Starts on the default
+            // (empty) context — see this function's doc comment for why, and
+            // AsyncSession::set_context_name for switching it per-query.
             let security = snmp2::v3::Security::new(
                 v3.security_name.as_bytes(),
                 auth_pw.expose_secret().as_bytes(),
@@ -143,8 +156,7 @@ pub async fn create_session(
             .with_auth(snmp2::v3::Auth::AuthPriv {
                 cipher: v3.priv_protocol.into(),
                 privacy_password: priv_pw.expose_secret().as_bytes().to_vec(),
-            })
-            .with_context_name(v3.context_name.as_deref().unwrap_or("").as_bytes());
+            });
 
             tracing::debug!(
                 ip = %ip,
