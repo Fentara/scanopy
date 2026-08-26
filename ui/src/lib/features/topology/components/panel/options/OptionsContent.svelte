@@ -450,6 +450,16 @@
 	/**
 	 * Toggle a single value in the generic metadata-filter hide-set.
 	 * Path: request.hide_metadata_values[view][entityType][filterType].
+	 *
+	 * Refuses the toggle that would hide every value a filter can take (e.g.
+	 * Interface.LinkState only has Linked/Unlinked — checking "hide" on both
+	 * leaves nothing that could ever match). That state isn't a real filter
+	 * choice, it's just an empty view indistinguishable from no data having
+	 * loaded yet, and it can't be undone from the UI once every checkbox in
+	 * the group is checked and there's nothing left to uncheck to see the
+	 * effect (see project-roadmap.md's 2026-08-26 entry — this exact state
+	 * had to be fixed via a direct API call, since the empty-topology overlay
+	 * covers the panel that would otherwise clear it).
 	 */
 	function toggleMetadataFilterValue(entityType: EntityType, filterType: string, valueId: string) {
 		const view = $activeView;
@@ -462,9 +472,20 @@
 			const byEntity = { ...(map[view] ?? {}) };
 			const byFilter = { ...(byEntity[entityType] ?? {}) };
 			const current = byFilter[filterType] ?? [];
-			const next = current.includes(valueId)
-				? current.filter((v) => v !== valueId)
-				: [...current, valueId];
+			const isHiding = !current.includes(valueId);
+			const next = isHiding
+				? [...current, valueId]
+				: current.filter((v) => v !== valueId);
+
+			if (isHiding) {
+				const allValues =
+					metadataFiltersByEntity[entityType]?.find((f) => f.filter_type === filterType)
+						?.values ?? [];
+				if (allValues.length > 0 && next.length >= allValues.length) {
+					return opts;
+				}
+			}
+
 			byFilter[filterType] = next;
 			byEntity[entityType] = byFilter;
 			return {

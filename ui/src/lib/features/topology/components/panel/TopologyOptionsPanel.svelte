@@ -40,7 +40,8 @@
 		isReadOnly = false,
 		onClearSelection,
 		onGroupCreated,
-		onDependencyTypeChange
+		onDependencyTypeChange,
+		aboveEmptyStateOverlay = false
 	}: {
 		topology: RenderableTopology | undefined;
 		tutorialTopology?: RenderableTopology;
@@ -48,6 +49,14 @@
 		onClearSelection?: () => void;
 		onGroupCreated?: (groupId: string) => void;
 		onDependencyTypeChange?: (type: string) => void;
+		// L2EmptyStateOverlay's shroud sits at z-20, and this panel's own default z-10
+		// leaves it just as covered/unclickable as the canvas underneath — the same
+		// treatment `isTutorial` already gets, for the same reason: whatever put the
+		// blank state on screen (a self-inflicted "every value hidden" filter, or
+		// simply a network with no neighbors discovered yet) has to stay reachable
+		// from underneath it, or there is no way back to a working view (see
+		// project-roadmap.md's 2026-08-26 entry).
+		aboveEmptyStateOverlay?: boolean;
 	} = $props();
 
 	let isTutorial = $derived(!!tutorialTopology);
@@ -77,7 +86,7 @@
 
 <!-- Floating Panel -->
 <div
-	class="topology-options absolute left-4 top-4 duration-300 {isTutorial
+	class="topology-options absolute left-4 top-4 duration-300 {isTutorial || aboveEmptyStateOverlay
 		? 'z-30'
 		: 'z-10'} {$optionsPanelExpanded ? '' : 'w-auto'}"
 	style={$optionsPanelExpanded ? `width: ${OPTIONS_PANEL_WIDTH_PX}px` : ''}

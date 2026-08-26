@@ -776,6 +776,7 @@
 						onDependencyTypeChange={$showDependencyTutorial
 							? () => (tutorialTypeToggled = true)
 							: undefined}
+						aboveEmptyStateOverlay={showL2EmptyState}
 					/>
 					<TopologyViewer bind:this={topologyViewer} topology={currentTopology} {isActive} />
 					{#if $showDependencyTutorial}
