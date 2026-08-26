@@ -23,8 +23,16 @@ Local patches (all marked in-source with `SCANOPY LOCAL PATCH`):
     hard-codes it empty, so no caller could address a non-default context; Cisco
     IOS-XE keeps its per-VLAN bridge FDB in one. `build_init` still sends the null
     context, as engine discovery requires.
+  * src/v3.rs `Security::set_context_name` / src/asyncsession.rs
+    `AsyncSession::set_context_name` — a *mutator* alongside the (upstream)
+    consuming `with_context_name` builder above. Context is a per-PDU field, not
+    part of the authenticated engine state, so switching it mid-session needs no
+    new handshake. Lets the daemon walk a device's Bridge-MIB across every VLAN it
+    reports using one session (see `mod.rs`'s per-VLAN loop), instead of paying a
+    new v3 handshake per VLAN or being limited to whichever single VLAN a
+    credential happens to be configured with.
 
-The first is the only one that blocks compilation. The other two are behaviour
+The first is the only one that blocks compilation. The rest are behaviour
 upstream does not offer, so returning to crates.io means re-applying them or
 getting them upstreamed.
 

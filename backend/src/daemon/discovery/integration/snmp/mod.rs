@@ -522,86 +522,16 @@ impl DiscoveryIntegration for SnmpIntegration {
             "ENTITY-MIB inventory queried"
         );
 
-        // The bridge and VLAN tables, and only those, come from the credential's context when it
-        // names one. Cisco IOS-XE partitions its forwarding database per VLAN and keeps a
-        // near-empty one in the default context, which is how a switch with a full FDB reported a
-        // single entry (GH #686). Everything else — ifTable, LLDP, ARP, the system MIB — stays on
-        // the default-context session: those live there on every device, and only one SNMP
-        // credential per host ever executes, so moving the whole session into a bridge context
-        // would take the interfaces with it.
-        //
-        // A second session costs a second v3 engine-discovery handshake, so it is opened only
-        // when a context is actually configured. If it cannot be opened, the default-context
-        // session is used and the shortfall reporting says what it found, rather than the scan
-        // losing its bridge data outright.
-        let mut context_session = match bridge_context(credential) {
-            Some(name) => {
-                match create_session(ip, credential, port, SnmpContext::FromCredential).await {
-                    Ok(s) => {
-                        tracing::debug!(ip = %ip, context = name, "Opened bridge-context session");
-                        Some(s)
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            ip = %ip,
-                            context = name,
-                            error = %e,
-                            "Could not open the credential's bridge context; reading bridge and \
-                             VLAN tables from the default context instead"
-                        );
-                        None
-                    }
-                }
-            }
-            None => None,
-        };
-        let bridge_session = context_session.as_mut().unwrap_or(&mut session);
-
-        // Walk dot1dBasePortIfIndex once and share it. Both the bridge FDB and per-port VLAN
-        // membership are keyed by bridge port, and each used to walk this table for itself —
-        // so a switch that answers the OID with silence rather than `noSuchObject` (the
-        // Ubiquiti USW-Pro-Max does) paid the walk timeout twice per scan for a table that
-        // was never going to arrive.
-        let bridge_ports = query_or_default(
-            ip,
-            "bridge_port_mapping",
-            query_bridge_port_mapping(bridge_session, ip),
-        )
-        .await;
-        tracing::debug!(
-            ip = %ip,
-            count = bridge_ports.records.len(),
-            complete = bridge_ports.complete,
-            "Bridge port mappings collected"
-        );
-
-        // Query bridge FDB for MAC-to-port mappings
-        let fdb = query_or_default(
-            ip,
-            "bridge_fdb",
-            query_bridge_fdb(bridge_session, ip, &bridge_ports),
-        )
-        .await;
-        let fdb_complete = fdb.complete;
-        let fdb_reason = fdb.reason;
-        // Same distinction the LLDP walk draws, and for the same reason: a device that answers
-        // `noSuchObject` for both forwarding tables has said nothing about its MACs, so an empty
-        // result is not authority to clear the ones already stored. It reads as a clean, complete,
-        // empty table otherwise — which is how a Catalyst queried without its per-VLAN context
-        // came to overwrite a good forwarding database with almost nothing (GH #686).
-        let fdb_authoritative = fdb.complete && !fdb.unsupported;
-        let bridge_fdb = fdb.records;
-        let fdb_count = bridge_fdb.len();
-        tracing::info!(
-            ip = %ip,
-            count = fdb_count,
-            complete = fdb_complete,
-            "Bridge FDB entries collected"
-        );
-
-        // Query VLAN table for VLAN names and persist as VLAN entities
+        // SCANOPY LOCAL: query the VLAN table on the *default*-context session, ahead of the
+        // bridge-context session below, for two reasons. First, its VLAN list is what drives
+        // that section's per-VLAN loop, so it has to exist first. Second — deviating from
+        // upstream here — on a real Cisco 3850 this table answered under the default context
+        // and came up empty under a named VLAN context, the opposite of upstream's assumption
+        // that it belongs with "bridge data." Reading it from `session` rather than
+        // `bridge_session` costs nothing on devices where it would have worked either way, and
+        // is the only place it actually returns data on this device.
         let vlan_table =
-            query_or_default(ip, "vlan_table", query_vlan_table(bridge_session, ip)).await;
+            query_or_default(ip, "vlan_table", query_vlan_table(&mut session, ip)).await;
         let vlan_names_outcome = SnmpGroupOutcome {
             complete: vlan_table.complete,
             observed: vlan_table.records.len(),
@@ -630,6 +560,154 @@ impl DiscoveryIntegration for SnmpIntegration {
         } else {
             std::collections::HashMap::new()
         };
+
+        // The bridge table, and only that, comes from the credential's context when it names
+        // one. Cisco IOS-XE partitions its forwarding database per VLAN and keeps a near-empty
+        // one in the default context, which is how a switch with a full FDB reported a single
+        // entry (GH #686). Everything else — ifTable, LLDP, ARP, the system MIB, and (on this
+        // device — see above) the VLAN table — stays on the default-context session: those live
+        // there regardless, and only one SNMP credential per host ever executes, so moving the
+        // whole session into a bridge context would take the interfaces with it.
+        //
+        // A second session costs a second v3 engine-discovery handshake, so it is opened only
+        // when a context is actually configured. If it cannot be opened, the default-context
+        // session is used and the shortfall reporting says what it found, rather than the scan
+        // losing its bridge data outright.
+        let mut context_session = match bridge_context(credential) {
+            Some(name) => {
+                match create_session(ip, credential, port, SnmpContext::FromCredential).await {
+                    Ok(s) => {
+                        tracing::debug!(ip = %ip, context = name, "Opened bridge-context session");
+                        Some(s)
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            ip = %ip,
+                            context = name,
+                            error = %e,
+                            "Could not open the credential's bridge context; reading the bridge \
+                             table from the default context instead"
+                        );
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
+        let has_context_session = context_session.is_some();
+        let bridge_session = context_session.as_mut().unwrap_or(&mut session);
+
+        // SCANOPY LOCAL: walk dot1dBasePortIfIndex + bridge FDB once per VLAN the device
+        // reports, not just the single one a credential happens to be configured with —
+        // otherwise Bridge FDB never covers more than one VLAN's worth of hosts no matter how
+        // many credentials are bound to this host (only one SNMP credential per host ever
+        // executes; see bridge_context's doc comment). Only safe when `context_session` is a
+        // genuinely separate session (`Some`): if it is `None`, `bridge_session` above is
+        // `&mut session`, the same default-context session every other query in this function
+        // still needs, and switching its context here would silently empty all of them exactly
+        // as in GH #686. In that case, fall back to the single walk upstream does.
+        let vlan_contexts: Vec<String> = if has_context_session && !vlan_table.is_empty() {
+            vlan_table
+                .iter()
+                .map(|v| format!("vlan-{}", v.vlan_id))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let mut bridge_ports = SnmpCollection::default();
+        let mut bridge_fdb: Vec<BridgeFdbEntry> = Vec::new();
+        let mut fdb_complete = true;
+        let mut fdb_unsupported = true;
+        let mut fdb_reason = None;
+        let mut fdb_discarded = 0;
+
+        if vlan_contexts.is_empty() {
+            // Walk dot1dBasePortIfIndex once and share it. Both the bridge FDB and per-port
+            // VLAN membership are keyed by bridge port, and each used to walk this table for
+            // itself — so a switch that answers the OID with silence rather than
+            // `noSuchObject` (the Ubiquiti USW-Pro-Max does) paid the walk timeout twice per
+            // scan for a table that was never going to arrive.
+            bridge_ports = query_or_default(
+                ip,
+                "bridge_port_mapping",
+                query_bridge_port_mapping(bridge_session, ip),
+            )
+            .await;
+            tracing::debug!(
+                ip = %ip,
+                count = bridge_ports.records.len(),
+                complete = bridge_ports.complete,
+                "Bridge port mappings collected"
+            );
+
+            let fdb = query_or_default(
+                ip,
+                "bridge_fdb",
+                query_bridge_fdb(bridge_session, ip, &bridge_ports),
+            )
+            .await;
+            fdb_complete = fdb.complete;
+            fdb_unsupported = fdb.unsupported;
+            fdb_reason = fdb.reason;
+            fdb_discarded = fdb.discarded;
+            bridge_fdb = fdb.records;
+        } else {
+            for vlan_context in &vlan_contexts {
+                bridge_session.set_context_name(vlan_context.as_bytes());
+                let this_bridge_ports = query_or_default(
+                    ip,
+                    "bridge_port_mapping",
+                    query_bridge_port_mapping(bridge_session, ip),
+                )
+                .await;
+                let this_fdb = query_or_default(
+                    ip,
+                    "bridge_fdb",
+                    query_bridge_fdb(bridge_session, ip, &this_bridge_ports),
+                )
+                .await;
+                tracing::debug!(
+                    ip = %ip,
+                    context = %vlan_context,
+                    bridge_port_count = this_bridge_ports.records.len(),
+                    fdb_count = this_fdb.records.len(),
+                    "Bridge-MIB walked for one VLAN context"
+                );
+                fdb_complete &= this_fdb.complete;
+                fdb_unsupported &= this_fdb.unsupported;
+                fdb_discarded += this_fdb.discarded;
+                if this_fdb.reason.is_some() {
+                    fdb_reason = this_fdb.reason;
+                }
+                bridge_fdb.extend(this_fdb.records);
+                // Kept for port_vlan_membership below, which needs *a* bridge-port map, not a
+                // merged one — last VLAN's mapping wins, matching the single-context walk this
+                // replaces.
+                bridge_ports = this_bridge_ports;
+            }
+            // Restore the credential's own configured context so anything using
+            // `bridge_session` afterward (port_vlan_membership) sees what it expects.
+            if let Some(name) = bridge_context(credential) {
+                bridge_session.set_context_name(name.as_bytes());
+            }
+        }
+
+        // Same distinction the LLDP walk draws, and for the same reason: a device that answers
+        // `noSuchObject` for both forwarding tables has said nothing about its MACs, so an empty
+        // result is not authority to clear the ones already stored. It reads as a clean, complete,
+        // empty table otherwise — which is how a Catalyst queried without its per-VLAN context
+        // came to overwrite a good forwarding database with almost nothing (GH #686).
+        let fdb_authoritative = fdb_complete && !fdb_unsupported;
+        let fdb_count = bridge_fdb.len();
+        tracing::info!(
+            ip = %ip,
+            count = fdb_count,
+            complete = fdb_complete,
+            vlans_walked = vlan_contexts.len().max(1),
+            discarded = fdb_discarded,
+            "Bridge FDB entries collected"
+        );
 
         // Query per-port VLAN membership
         let port_vlan_membership = query_or_default(

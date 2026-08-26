@@ -171,6 +171,23 @@ impl AsyncSession {
         Ok(None)
     }
 
+    /// SCANOPY LOCAL PATCH — see vendor/snmp2/README.md.
+    ///
+    /// Set the SNMPv3 ScopedPDU contextName transmitted with every subsequent request on
+    /// this session, without a new engine-discovery handshake — see
+    /// [`crate::v3::Security::set_context_name`]. No-op for v1/v2c (no context concept)
+    /// or a session with no security configured.
+    #[cfg(not(feature = "v3"))]
+    #[allow(clippy::unused_self)]
+    pub fn set_context_name(&mut self, _context_name: &[u8]) {}
+
+    #[cfg(feature = "v3")]
+    pub fn set_context_name(&mut self, context_name: &[u8]) {
+        if let Some(ref mut security) = self.security {
+            security.set_context_name(context_name);
+        }
+    }
+
     #[cfg(not(feature = "v3"))]
     #[allow(clippy::unused_self)]
     fn prepare(&mut self) {}

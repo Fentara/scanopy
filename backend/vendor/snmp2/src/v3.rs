@@ -310,6 +310,16 @@ impl Security {
         self
     }
 
+    /// SCANOPY LOCAL PATCH: change the contextName for subsequent requests on an
+    /// already-built session. Context is a per-PDU ScopedPDU field (RFC 3412), not part
+    /// of the authenticated engine state (engine ID/boots/time, keys), so this needs no
+    /// new engine-discovery handshake — see [`crate::AsyncSession::set_context_name`].
+    /// Lets a caller walk a device's per-VLAN Bridge-MIB across every VLAN it has using
+    /// one session, instead of one session per VLAN.
+    pub fn set_context_name(&mut self, context_name: &[u8]) {
+        self.context_name = context_name.to_vec();
+    }
+
     pub(crate) fn another_key_extension_method(&mut self) -> Option<KeyExtension> {
         if let Auth::AuthPriv { ref cipher, .. } = self.auth
             && cipher.priv_key_needs_extension(&self.auth_protocol)
